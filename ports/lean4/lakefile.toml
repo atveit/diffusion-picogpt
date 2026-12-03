@@ -1,0 +1,7 @@
+name = "diffusion_picogpt"
+version = "0.1.0"
+defaultTargets = ["DiffusionPicoGPT"]
+
+[[lean_exe]]
+name = "DiffusionPicoGPT"
+root = "DiffusionPicoGPT"
