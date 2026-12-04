@@ -2,14 +2,18 @@
 # Supports MDLM bidirectional diffusion, BD3-LM Block Diffusion, and fp32 / int8 DPIC .bin weights.
 # Usage: mojo run diffusion_picogpt.mojo --weights ../test_tiny_fp32.bin --verify ../test_reference.json
 
+from algorithm import parallelize
 from collections import Dict, List
 from math import cos, exp, log, sin, sqrt
-from memory import bitcast
+from memory import UnsafePointer, bitcast
 from sys import argv
+from sys.info import simd_width_of
 
 alias RMS_EPS: Float32 = 1.1920929e-7
 alias EVAL_EPS: Float32 = 1e-3
 alias NEG_INF: Float32 = -1e30
+alias SIMD_W: Int = simd_width_of[DType.float32]()
+alias SIMD_W2: Int = SIMD_W * 2
 
 
 @fieldwise_init
@@ -32,12 +36,16 @@ struct ModelConfig(Copyable, Movable):
 @fieldwise_init
 struct Tensor(Copyable, Movable):
     var shape: List[Int]
+    var is_int8: Bool
     var data: List[Float32]
+    var scales_off: Int
+    var q_off: Int
 
 
 @fieldwise_init
 struct Model(Copyable, Movable):
     var cfg: ModelConfig
+    var buf: List[UInt8]
     var tensors: Dict[String, Tensor]
 
 
@@ -242,33 +250,28 @@ fn load_dpic(path: String) raises -> Model:
 
         var dtype = Int(read_u32_le(buf, off))
         off += 4
-        var data = List[Float32](length=numel, fill=0.0)
+        var b_ptr = buf.unsafe_ptr()
 
         if dtype == 0:
+            var data = List[Float32](unsafe_uninit_length=numel)
+            var d_ptr = data.unsafe_ptr()
+            var src_f32 = (b_ptr + off).bitcast[Float32]()
             for i in range(numel):
-                data[i] = read_f32_le(buf, off)
-                off += 4
+                d_ptr[i] = src_f32[i]
+            off += numel * 4
+            tensors[name] = Tensor(shape^, False, data^, 0, 0)
         elif dtype == 1:
+            # Zero-copy int8 tensor: keep scales + int8 weights inside `buf` for fused int8 SIMD matmul
             var rows = shape[0]
-            var cols = shape[1]
-            var scales = List[Float32](length=rows, fill=0.0)
-            for r in range(rows):
-                scales[r] = read_f32_le(buf, off)
-                off += 4
-            for r in range(rows):
-                var s = scales[r]
-                var base = r * cols
-                for c in range(cols):
-                    var q = bitcast[DType.int8](buf[off])
-                    off += 1
-                    data[base + c] = Float32(q) * s
-            off = align4(off)
+            var scales_off = off
+            off += rows * 4
+            var q_off = off
+            off = align4(off + numel)
+            tensors[name] = Tensor(shape^, True, List[Float32](), scales_off, q_off)
         else:
             raise Error("Unsupported tensor dtype for " + name)
 
-        tensors[name] = Tensor(shape^, data^)
-
-    return Model(cfg^, tensors^)
+    return Model(cfg^, buf^, tensors^)
 
 
 # --- Tensor Math Ops ---
@@ -276,35 +279,389 @@ fn load_dpic(path: String) raises -> Model:
 
 fn rms_norm(x: List[Float32], rows: Int, dim: Int, gains: List[Float32], has_gains: Bool) -> List[Float32]:
     var out = List[Float32](length=rows * dim, fill=0.0)
+    var xp = x.unsafe_ptr()
+    var op = out.unsafe_ptr()
+    var gp = gains.unsafe_ptr()
     var inv_dim = Float32(1.0) / Float32(dim)
     for r in range(rows):
         var base = r * dim
-        var ss: Float32 = 0.0
-        for i in range(dim):
-            var v = x[base + i]
+        var acc = SIMD[DType.float32, SIMD_W2](0.0)
+        var i = 0
+        while i + SIMD_W2 <= dim:
+            var v = xp.load[width=SIMD_W2](base + i)
+            acc += v * v
+            i += SIMD_W2
+        var ss = acc.reduce_add()
+        while i < dim:
+            var v = xp[base + i]
             ss += v * v
+            i += 1
         var inv = Float32(1.0) / sqrt(ss * inv_dim + RMS_EPS)
+        var inv_v = SIMD[DType.float32, SIMD_W2](inv)
+        i = 0
         if has_gains:
-            for i in range(dim):
-                out[base + i] = x[base + i] * inv * gains[i]
+            while i + SIMD_W2 <= dim:
+                var v = xp.load[width=SIMD_W2](base + i)
+                var g = gp.load[width=SIMD_W2](i)
+                op.store[width=SIMD_W2](base + i, v * inv_v * g)
+                i += SIMD_W2
+            while i < dim:
+                op[base + i] = xp[base + i] * inv * gp[i]
+                i += 1
         else:
-            for i in range(dim):
-                out[base + i] = x[base + i] * inv
+            while i + SIMD_W2 <= dim:
+                var v = xp.load[width=SIMD_W2](base + i)
+                op.store[width=SIMD_W2](base + i, v * inv_v)
+                i += SIMD_W2
+            while i < dim:
+                op[base + i] = xp[base + i] * inv
+                i += 1
     return out^
 
 
 fn matmul_t(a: List[Float32], a_start: Int, w: List[Float32], m: Int, k: Int, n: Int) -> List[Float32]:
-    # Computes A[m, k] @ W[n, k]^T -> Out[m, n]
-    var out = List[Float32](length=m * n, fill=0.0)
-    for i in range(m):
-        var a_off = a_start + i * k
-        var o_off = i * n
-        for j in range(n):
-            var w_off = j * k
-            var acc: Float32 = 0.0
-            for p in range(k):
-                acc += a[a_off + p] * w[w_off + p]
-            out[o_off + j] = acc
+    # Computes A[m, k] @ W[n, k]^T -> Out[m, n] (FP32 weights)
+    var out = List[Float32](unsafe_uninit_length=m * n)
+    var ap = a.unsafe_ptr() + a_start
+    var wp = w.unsafe_ptr()
+    var op = out.unsafe_ptr()
+
+    alias COL_TILE: Int = 32
+    var n_tiles = (n + COL_TILE - 1) // COL_TILE
+
+    @parameter
+    fn compute_tile(tile_idx: Int):
+        var j_start = tile_idx * COL_TILE
+        var j_end = j_start + COL_TILE
+        if j_end > n:
+            j_end = n
+
+        # 4 rows of A x 2 rows of W register-blocked SIMD micro-kernel
+        var i = 0
+        while i + 4 <= m:
+            var a0_off = i * k
+            var a1_off = (i + 1) * k
+            var a2_off = (i + 2) * k
+            var a3_off = (i + 3) * k
+            var o0_off = i * n
+            var o1_off = (i + 1) * n
+            var o2_off = (i + 2) * n
+            var o3_off = (i + 3) * n
+
+            var j = j_start
+            while j + 2 <= j_end:
+                var w0_off = j * k
+                var w1_off = (j + 1) * k
+                var c00 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c01 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c10 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c11 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c20 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c21 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c30 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c31 = SIMD[DType.float32, SIMD_W2](0.0)
+                var p = 0
+                while p + SIMD_W2 <= k:
+                    var w0 = wp.load[width=SIMD_W2](w0_off + p)
+                    var w1 = wp.load[width=SIMD_W2](w1_off + p)
+                    var a0 = ap.load[width=SIMD_W2](a0_off + p)
+                    var a1 = ap.load[width=SIMD_W2](a1_off + p)
+                    var a2 = ap.load[width=SIMD_W2](a2_off + p)
+                    var a3 = ap.load[width=SIMD_W2](a3_off + p)
+                    c00 = a0.fma(w0, c00)
+                    c01 = a0.fma(w1, c01)
+                    c10 = a1.fma(w0, c10)
+                    c11 = a1.fma(w1, c11)
+                    c20 = a2.fma(w0, c20)
+                    c21 = a2.fma(w1, c21)
+                    c30 = a3.fma(w0, c30)
+                    c31 = a3.fma(w1, c31)
+                    p += SIMD_W2
+                var s00 = c00.reduce_add()
+                var s01 = c01.reduce_add()
+                var s10 = c10.reduce_add()
+                var s11 = c11.reduce_add()
+                var s20 = c20.reduce_add()
+                var s21 = c21.reduce_add()
+                var s30 = c30.reduce_add()
+                var s31 = c31.reduce_add()
+                while p < k:
+                    var w0s = wp[w0_off + p]
+                    var w1s = wp[w1_off + p]
+                    s00 += ap[a0_off + p] * w0s
+                    s01 += ap[a0_off + p] * w1s
+                    s10 += ap[a1_off + p] * w0s
+                    s11 += ap[a1_off + p] * w1s
+                    s20 += ap[a2_off + p] * w0s
+                    s21 += ap[a2_off + p] * w1s
+                    s30 += ap[a3_off + p] * w0s
+                    s31 += ap[a3_off + p] * w1s
+                    p += 1
+                op[o0_off + j] = s00
+                op[o0_off + j + 1] = s01
+                op[o1_off + j] = s10
+                op[o1_off + j + 1] = s11
+                op[o2_off + j] = s20
+                op[o2_off + j + 1] = s21
+                op[o3_off + j] = s30
+                op[o3_off + j + 1] = s31
+                j += 2
+
+            while j < j_end:
+                var w0_off = j * k
+                var c0 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c1 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c2 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c3 = SIMD[DType.float32, SIMD_W2](0.0)
+                var p = 0
+                while p + SIMD_W2 <= k:
+                    var w0 = wp.load[width=SIMD_W2](w0_off + p)
+                    c0 = ap.load[width=SIMD_W2](a0_off + p).fma(w0, c0)
+                    c1 = ap.load[width=SIMD_W2](a1_off + p).fma(w0, c1)
+                    c2 = ap.load[width=SIMD_W2](a2_off + p).fma(w0, c2)
+                    c3 = ap.load[width=SIMD_W2](a3_off + p).fma(w0, c3)
+                    p += SIMD_W2
+                var s0 = c0.reduce_add()
+                var s1 = c1.reduce_add()
+                var s2 = c2.reduce_add()
+                var s3 = c3.reduce_add()
+                while p < k:
+                    var w0s = wp[w0_off + p]
+                    s0 += ap[a0_off + p] * w0s
+                    s1 += ap[a1_off + p] * w0s
+                    s2 += ap[a2_off + p] * w0s
+                    s3 += ap[a3_off + p] * w0s
+                    p += 1
+                op[o0_off + j] = s0
+                op[o1_off + j] = s1
+                op[o2_off + j] = s2
+                op[o3_off + j] = s3
+                j += 1
+            i += 4
+
+        # Remaining 1..3 rows of A
+        while i < m:
+            var a_off = i * k
+            var o_off = i * n
+            for j in range(j_start, j_end):
+                var w_off = j * k
+                var acc = SIMD[DType.float32, SIMD_W2](0.0)
+                var p = 0
+                while p + SIMD_W2 <= k:
+                    acc = ap.load[width=SIMD_W2](a_off + p).fma(wp.load[width=SIMD_W2](w_off + p), acc)
+                    p += SIMD_W2
+                var s = acc.reduce_add()
+                while p < k:
+                    s += ap[a_off + p] * wp[w_off + p]
+                    p += 1
+                op[o_off + j] = s
+            i += 1
+
+    if m * n * k >= 65536 and n_tiles > 1:
+        parallelize[compute_tile](n_tiles)
+    else:
+        for t_idx in range(n_tiles):
+            compute_tile(t_idx)
+
+    return out^
+
+
+fn matmul_t_int8(
+    a: List[Float32],
+    a_start: Int,
+    buf: List[UInt8],
+    scales_off: Int,
+    q_off: Int,
+    m: Int,
+    k: Int,
+    n: Int,
+) -> List[Float32]:
+    # Fused per-row int8 dequantizing matmul: A[m, k] @ (scale * Q_int8[n, k])^T -> Out[m, n]
+    # Reads 4x fewer weight bytes from DRAM and multiplies by row scale once per dot product.
+    var out = List[Float32](unsafe_uninit_length=m * n)
+    var ap = a.unsafe_ptr() + a_start
+    var b_ptr = buf.unsafe_ptr()
+    var sp = (b_ptr + scales_off).bitcast[Float32]()
+    var qp = (b_ptr + q_off).bitcast[Int8]()
+    var op = out.unsafe_ptr()
+
+    alias COL_TILE: Int = 32
+    var n_tiles = (n + COL_TILE - 1) // COL_TILE
+
+    @parameter
+    fn compute_tile(tile_idx: Int):
+        var j_start = tile_idx * COL_TILE
+        var j_end = j_start + COL_TILE
+        if j_end > n:
+            j_end = n
+
+        var i = 0
+        while i + 4 <= m:
+            var a0_off = i * k
+            var a1_off = (i + 1) * k
+            var a2_off = (i + 2) * k
+            var a3_off = (i + 3) * k
+            var o0_off = i * n
+            var o1_off = (i + 1) * n
+            var o2_off = (i + 2) * n
+            var o3_off = (i + 3) * n
+
+            var j = j_start
+            while j + 2 <= j_end:
+                var w0_off = j * k
+                var w1_off = (j + 1) * k
+                var c00 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c01 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c10 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c11 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c20 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c21 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c30 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c31 = SIMD[DType.float32, SIMD_W2](0.0)
+                var p = 0
+                while p + SIMD_W2 <= k:
+                    var w0 = qp.load[width=SIMD_W2](w0_off + p).cast[DType.float32]()
+                    var w1 = qp.load[width=SIMD_W2](w1_off + p).cast[DType.float32]()
+                    var a0 = ap.load[width=SIMD_W2](a0_off + p)
+                    var a1 = ap.load[width=SIMD_W2](a1_off + p)
+                    var a2 = ap.load[width=SIMD_W2](a2_off + p)
+                    var a3 = ap.load[width=SIMD_W2](a3_off + p)
+                    c00 = a0.fma(w0, c00)
+                    c01 = a0.fma(w1, c01)
+                    c10 = a1.fma(w0, c10)
+                    c11 = a1.fma(w1, c11)
+                    c20 = a2.fma(w0, c20)
+                    c21 = a2.fma(w1, c21)
+                    c30 = a3.fma(w0, c30)
+                    c31 = a3.fma(w1, c31)
+                    p += SIMD_W2
+                var s00 = c00.reduce_add()
+                var s01 = c01.reduce_add()
+                var s10 = c10.reduce_add()
+                var s11 = c11.reduce_add()
+                var s20 = c20.reduce_add()
+                var s21 = c21.reduce_add()
+                var s30 = c30.reduce_add()
+                var s31 = c31.reduce_add()
+                while p < k:
+                    var w0s = Float32(qp[w0_off + p])
+                    var w1s = Float32(qp[w1_off + p])
+                    s00 += ap[a0_off + p] * w0s
+                    s01 += ap[a0_off + p] * w1s
+                    s10 += ap[a1_off + p] * w0s
+                    s11 += ap[a1_off + p] * w1s
+                    s20 += ap[a2_off + p] * w0s
+                    s21 += ap[a2_off + p] * w1s
+                    s30 += ap[a3_off + p] * w0s
+                    s31 += ap[a3_off + p] * w1s
+                    p += 1
+                var sc0 = sp[j]
+                var sc1 = sp[j + 1]
+                op[o0_off + j] = s00 * sc0
+                op[o0_off + j + 1] = s01 * sc1
+                op[o1_off + j] = s10 * sc0
+                op[o1_off + j + 1] = s11 * sc1
+                op[o2_off + j] = s20 * sc0
+                op[o2_off + j + 1] = s21 * sc1
+                op[o3_off + j] = s30 * sc0
+                op[o3_off + j + 1] = s31 * sc1
+                j += 2
+
+            while j < j_end:
+                var w0_off = j * k
+                var c0 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c1 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c2 = SIMD[DType.float32, SIMD_W2](0.0)
+                var c3 = SIMD[DType.float32, SIMD_W2](0.0)
+                var p = 0
+                while p + SIMD_W2 <= k:
+                    var w0 = qp.load[width=SIMD_W2](w0_off + p).cast[DType.float32]()
+                    c0 = ap.load[width=SIMD_W2](a0_off + p).fma(w0, c0)
+                    c1 = ap.load[width=SIMD_W2](a1_off + p).fma(w0, c1)
+                    c2 = ap.load[width=SIMD_W2](a2_off + p).fma(w0, c2)
+                    c3 = ap.load[width=SIMD_W2](a3_off + p).fma(w0, c3)
+                    p += SIMD_W2
+                var s0 = c0.reduce_add()
+                var s1 = c1.reduce_add()
+                var s2 = c2.reduce_add()
+                var s3 = c3.reduce_add()
+                while p < k:
+                    var w0s = Float32(qp[w0_off + p])
+                    s0 += ap[a0_off + p] * w0s
+                    s1 += ap[a1_off + p] * w0s
+                    s2 += ap[a2_off + p] * w0s
+                    s3 += ap[a3_off + p] * w0s
+                    p += 1
+                var sc0 = sp[j]
+                op[o0_off + j] = s0 * sc0
+                op[o1_off + j] = s1 * sc0
+                op[o2_off + j] = s2 * sc0
+                op[o3_off + j] = s3 * sc0
+                j += 1
+            i += 4
+
+        while i < m:
+            var a_off = i * k
+            var o_off = i * n
+            for j in range(j_start, j_end):
+                var w_off = j * k
+                var acc = SIMD[DType.float32, SIMD_W2](0.0)
+                var p = 0
+                while p + SIMD_W2 <= k:
+                    var wv = qp.load[width=SIMD_W2](w_off + p).cast[DType.float32]()
+                    acc = ap.load[width=SIMD_W2](a_off + p).fma(wv, acc)
+                    p += SIMD_W2
+                var s = acc.reduce_add()
+                while p < k:
+                    s += ap[a_off + p] * Float32(qp[w_off + p])
+                    p += 1
+                op[o_off + j] = s * sp[j]
+            i += 1
+
+    if m * n * k >= 65536 and n_tiles > 1:
+        parallelize[compute_tile](n_tiles)
+    else:
+        for t_idx in range(n_tiles):
+            compute_tile(t_idx)
+
+    return out^
+
+
+fn linear(a: List[Float32], a_start: Int, model: Model, key: String, m: Int, k: Int, n: Int) raises -> List[Float32]:
+    if model.tensors[key].is_int8:
+        return matmul_t_int8(
+            a, a_start, model.buf, model.tensors[key].scales_off, model.tensors[key].q_off, m, k, n
+        )
+    return matmul_t(a, a_start, model.tensors[key].data, m, k, n)
+
+
+fn embed_lookup(model: Model, key: String, ids: List[Int], T: Int, D: Int) raises -> List[Float32]:
+    var out = List[Float32](unsafe_uninit_length=T * D)
+    var op = out.unsafe_ptr()
+    if model.tensors[key].is_int8:
+        var b_ptr = model.buf.unsafe_ptr()
+        var sp = (b_ptr + model.tensors[key].scales_off).bitcast[Float32]()
+        var qp = (b_ptr + model.tensors[key].q_off).bitcast[Int8]()
+        for t in range(T):
+            var row = ids[t]
+            var sc = sp[row]
+            var sc_v = SIMD[DType.float32, SIMD_W2](sc)
+            var src = row * D
+            var dst = t * D
+            var d = 0
+            while d + SIMD_W2 <= D:
+                op.store[width=SIMD_W2](dst + d, qp.load[width=SIMD_W2](src + d).cast[DType.float32]() * sc_v)
+                d += SIMD_W2
+            while d < D:
+                op[dst + d] = Float32(qp[src + d]) * sc
+                d += 1
+    else:
+        var ep = model.tensors[key].data.unsafe_ptr()
+        for t in range(T):
+            var src = ids[t] * D
+            var dst = t * D
+            for d in range(D):
+                op[dst + d] = ep[src + d]
     return out^
 
 
@@ -348,12 +705,12 @@ fn time_embed(model: Model, t_vec: List[Float32]) raises -> List[Float32]:
             var arg = t_vec[ti] * freq
             sin_cos[ti * in_dim + i] = sin(arg)
             sin_cos[ti * in_dim + half + i] = cos(arg)
-    var h = matmul_t(sin_cos, 0, w1.data, T, in_dim, hid_dim)
+    var h = linear(sin_cos, 0, model, "time_embed.fc1.weight", T, in_dim, hid_dim)
     for ti in range(T):
         for j in range(hid_dim):
             var v = h[ti * hid_dim + j] + b1[j]
             h[ti * hid_dim + j] = v / (Float32(1.0) + exp(-v))
-    var out = matmul_t(h, 0, w2.data, T, hid_dim, out_dim)
+    var out = linear(h, 0, model, "time_embed.fc2.weight", T, hid_dim, out_dim)
     for ti in range(T):
         for j in range(out_dim):
             out[ti * out_dim + j] += b2[j]
@@ -393,13 +750,7 @@ fn forward(
             ids[L + i] = x_clean[i]
             positions[L + i] = i
 
-    var embed_w = model.tensors["embed.weight"].data.copy()
-    var x_raw = List[Float32](length=T * D, fill=0.0)
-    for t in range(T):
-        var src = ids[t] * D
-        var dst = t * D
-        for d in range(D):
-            x_raw[dst + d] = embed_w[src + d]
+    var x_raw = embed_lookup(model, "embed.weight", ids, T, D)
 
     var empty_gains = List[Float32]()
     var x = rms_norm(x_raw, T, D, model.tensors["norm_in.gains"].data, True)
@@ -421,14 +772,7 @@ fn forward(
     var ves = List[List[Float32]]()
     for k in range(n_ve):
         var ve_key = "value_embeds." + String(k) + ".weight"
-        var ve_w = model.tensors[ve_key].data.copy()
-        var ve = List[Float32](length=T * D, fill=0.0)
-        for t in range(T):
-            var src = ids[t] * D
-            var dst = t * D
-            for d in range(D):
-                ve[dst + d] = ve_w[src + d]
-        ves.append(ve^)
+        ves.append(embed_lookup(model, ve_key, ids, T, D))
 
     var n_skips = (n_layers // 2) if (model.cfg.use_unet_skips and n_layers >= 2) else 0
     var dec_start = n_layers - n_skips
@@ -449,7 +793,7 @@ fn forward(
 
         var p = "blocks." + String(layer)
         var x_norm1 = rms_norm(x, T, D, model.tensors[p + ".norm1.gains"].data, True)
-        var qkv = matmul_t(x_norm1, 0, model.tensors[p + ".attn.qkv.weight"].data, T, D, 3 * D)
+        var qkv = linear(x_norm1, 0, model, p + ".attn.qkv.weight", T, D, 3 * D)
         for t in range(T):
             var b = t * 3 * D
             var dst = t * D
@@ -521,17 +865,17 @@ fn forward(
                     for d in range(hd):
                         attn_out[o_base + d] += w * v_buf[v_base + d]
 
-        var attn_proj = matmul_t(attn_out, 0, model.tensors[p + ".attn.proj.weight"].data, T, D, D)
+        var attn_proj = linear(attn_out, 0, model, p + ".attn.proj.weight", T, D, D)
         for i in range(len(x)):
             x[i] += attn_proj[i]
 
         var x_norm2 = rms_norm(x, T, D, model.tensors[p + ".norm2.gains"].data, True)
         var fc_shape0 = model.tensors[p + ".mlp.fc.weight"].shape[0]
-        var h_mlp = matmul_t(x_norm2, 0, model.tensors[p + ".mlp.fc.weight"].data, T, D, fc_shape0)
+        var h_mlp = linear(x_norm2, 0, model, p + ".mlp.fc.weight", T, D, fc_shape0)
         for i in range(len(h_mlp)):
             var r = h_mlp[i] if h_mlp[i] > 0.0 else Float32(0.0)
             h_mlp[i] = r * r
-        var mlp_out = matmul_t(h_mlp, 0, model.tensors[p + ".mlp.proj.weight"].data, T, fc_shape0, D)
+        var mlp_out = linear(h_mlp, 0, model, p + ".mlp.proj.weight", T, fc_shape0, D)
         for i in range(len(x)):
             x[i] += mlp_out[i]
 
@@ -540,13 +884,32 @@ fn forward(
 
     var x_out = rms_norm(x, T, D, model.tensors["norm_out.gains"].data, True)
     var V = model.tensors["lm_head.weight"].shape[0]
-    var logits = matmul_t(x_out, 0, model.tensors["lm_head.weight"].data, L, D, V)
+    var logits = linear(x_out, 0, model, "lm_head.weight", L, D, V)
     var cap = model.cfg.logit_softcap
     if cap > 0.0:
         var cap2 = cap * cap
-        for i in range(len(logits)):
-            var v = logits[i]
-            logits[i] = (cap * v) / sqrt(v * v + cap2)
+        var lp = logits.unsafe_ptr()
+        var cap_v = SIMD[DType.float32, SIMD_W2](cap)
+        var cap2_v = SIMD[DType.float32, SIMD_W2](cap2)
+
+        @parameter
+        fn softcap_row(row: Int):
+            var base = row * V
+            var c = 0
+            while c + SIMD_W2 <= V:
+                var v = lp.load[width=SIMD_W2](base + c)
+                lp.store[width=SIMD_W2](base + c, (cap_v * v) / sqrt(v * v + cap2_v))
+                c += SIMD_W2
+            while c < V:
+                var v = lp[base + c]
+                lp[base + c] = (cap * v) / sqrt(v * v + cap2)
+                c += 1
+
+        if L * V >= 65536 and L > 1:
+            parallelize[softcap_row](L)
+        else:
+            for row in range(L):
+                softcap_row(row)
     return logits^
 
 

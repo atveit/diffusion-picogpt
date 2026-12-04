@@ -90,7 +90,8 @@ Every port under [`ports/`](ports/) is a self-contained single file with **zero 
 
 | Language | Path | `fp32` Parity (`MDLM` / `Block`) | 278M Live Wall Time (Apple M2 Max / H100) | Verified Runtime |
 | :--- | :--- | :---: | :---: | :--- |
-| **Python (NumPy)** | [`diffusion_picogpt.py`](diffusion_picogpt.py) | `1.79e-06` / `1.67e-06` | **0.064 s** *(1-pass)* · **0.22 s** *(4-step, Accelerate BLAS)* | Python 3.12 + NumPy (0 PyTorch) |
+| **Mojo** *(SIMD + parallel + fused `int8`)* | [`ports/mojo/`](ports/mojo/) | `2.38e-07` / `2.38e-07` | **~0.028 s/step** · **0.39 s** *(1-step)* · **0.56 s** *(8-step total, incl. load!)* | Mojo `0.25.7` (`mojo build`, zero deps) |
+| **Python (NumPy)** | [`diffusion_picogpt.py`](diffusion_picogpt.py) | `1.79e-06` / `1.67e-06` | **0.064 s** *(1-pass)* · **0.22 s** *(4-step)* · **0.87 s** *(8-step total, Accelerate BLAS)* | Python 3.12 + NumPy (0 PyTorch) |
 | **CUDA C++** | [`ports/cuda/`](ports/cuda/) | `3.58e-07` / `3.58e-07` | **4.04 s** *(2 blocks = 32 tok, load+init on H100)* | `nvcc` CUDA 13.0 (**NVIDIA H100**) |
 | **C99** | [`ports/c/`](ports/c/) | `3.62e-07` / `3.56e-07` | **2.95 s** *(1-step)* · **11.60 s** *(4-step, 1 thread)* | Apple Clang 17 (`-O3 -march=native`) |
 | **Rust** | [`ports/rust/`](ports/rust/) | `3.58e-07` / `3.58e-07` | **2.98 s** *(1-step)* · **11.60 s** *(4-step, 1 thread)* | `rustc 1.86.0 -O` (0 warnings) |
@@ -99,10 +100,9 @@ Every port under [`ports/`](ports/) is a self-contained single file with **zero 
 | **Kotlin (JVM)** | [`ports/kotlin/`](ports/kotlin/) | `3.58e-07` / `3.58e-07` | **3.95 s** *(1-step)* · **13.36 s** *(4-step, 1 thread)* | `kotlinc 2.5.0` / OpenJDK 27 |
 | **Go** | [`ports/go/`](ports/go/) | `3.62e-07` / `3.56e-07` | **4.42 s** *(1-step)* · **17.71 s** *(4-step, 1 thread)* | `go build` (zero deps) |
 | **TypeScript** | [`ports/typescript/`](ports/typescript/) | `3.58e-07` / `2.38e-07` | **~4.4 s/step** · **35.15 s** *(8-step, 1 thread)* | Node v25.9.0 (native TS) |
-| **Mojo** | [`ports/mojo/`](ports/mojo/) | `3.58e-07` / `4.77e-07` | **~4.5 s/step** · **35.66 s** *(8-step, 1 thread)* | Mojo `0.25.7` (`mojo build`) |
 | **Lean 4** *(+ 8 proofs)* | [`ports/lean4/`](ports/lean4/) | `3.29e-07` / `2.19e-07` | **32.07 s** *(1-pass 278M, pure `FloatArray`, `4.4e-6` diff)* | Lean 4.36.0 (`lake build`, 0 `sorry`) |
 
-*(NumPy's 0.064 s 1-pass speed comes from multi-threaded Apple Accelerate BLAS SGEMM; all compiled CPU ports above use clean, single-threaded, zero-dependency loops for readability and achieved **21/21 exact token match** against Python on the 278M checkpoint.)*
+*(Our Mojo port demonstrates native zero-dependency SIMD + `parallelize` + zero-copy fused `int8` matmul — beating multi-threaded Apple Accelerate BLAS in NumPy at **~28 ms/step** and **0.56 s** for full 8-step 278M infilling including weight load! The other CPU ports intentionally keep simple single-threaded loops for readability; all 11 runtimes achieved **21/21 exact token match** against Python on the 278M checkpoint.)*
 
 ---
 
